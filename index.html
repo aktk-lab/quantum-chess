@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>量子チェス（PWA・単一HTML版）</title>
+
+<!-- 盤UI用 -->
+<script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://cdn.tailwindcss.com"></script>
+<meta name="theme-color" content="#111827" />
+<style>
+  html, body, #root { height: 100%; }
+  body { background: #0b1020; }
+  /* 円形トークン（木目風） */
+  .piece {
+    width: 2.6rem; height: 2.6rem; border-radius: 9999px;
+    background: linear-gradient(#f8e7c7, #ecd5a4);
+    border: 2px solid #a9793a;
+    box-shadow: 0 1px 0 #ffffff inset, 0 2px 6px rgba(0,0,0,.15);
+    display: flex; align-items: center; justify-content: center;
+    user-select: none; position: relative;
+  }
+  .w-side { color:#1f2937; }
+  .b-side { color:#0b1a40; filter:saturate(1.2); }
+  .piece-text { font-size: 1.35rem; line-height: 1; }
+  .badge {
+    position:absolute; top:2px; right:2px; font-size:10px;
+    background:#111827; color:#fff; padding:0 4px; border-radius:8px; opacity:.85;
+  }
+  .badge-left { right:auto; left:2px; }
+</style>
+</head>
+<body class="bg-neutral-50 text-neutral-900">
+  <div id="root"></div>
+  <noscript>JavaScriptを有効にしてください</noscript>
+
+  <!-- ========== 量子チェス（React 単一ファイル） ========== -->
+  <script type="text/babel">
+    const { useState } = React;
+
+    // ---- 基礎 ----
+    const inside = (f,r) => f>=0 && f<8 && r>=0 && r<8;
+    const sqEq = (a,b) => !!a && !!b && a.f===b.f && a.r===b.r;
+    const DC = x => JSON.parse(JSON.stringify(x));
+    const QE_KINDS = ["R","B","Q"]; // 分岐可
+    const dir = (side) => side==="White" ? -1 : 1; // Whiteは上へ(-1), Blackは下へ(+1)
+
+    // 盤・駒状態
+    const emptyBoard = () => Array.from({length:8},()=>Array.from({length:8},()=>({})));
+    let nextId=1; const nid=()=>`p${nextId++}`;
+    const place=(board,pieces,side,kind,f,r)=>{
+      const id=nid();
+      pieces[id]={id,side,kind,quantum:{status:"none",origin:{f,r},branches:[{f,r},{f,r}]}};
+      board[r][f].pieceId=id;
+    };
+
+    // 初期配置（白下・黒上にしても良いが、ここでは一般的UI：白=手前(行6,7)）
+    const setupInitial=()=>{
+      const b=emptyBoard(); const ps={};
+      // Black (上)
+      place(b,ps,"Black","R",0,0); place(b,ps,"Black","N",1,0); place(b,ps,"Black","B",2,0); place(b,ps,"Black","Q",3,0);
+      place(b,ps,"Black","K",4,0); place(b,ps,"Black","B",5,0); place(b,ps,"Black","N",6,0); place(b,ps,"Black","R",7,0);
+      for(let f=0;f<8;f++) place(b,ps,"Black","P",f,1);
+      // White (下)
+      for(let f=0;f<8;f++) place(b,ps,"White","P",f,6);
+      place(b,ps,"White","R",0,7); place(b,ps,"White","N",1,7); place(b,ps,"White","B",2,7); place(b,ps,"White","Q",3,7);
+      place(b,ps,"White","K",4,7); place(b,ps,"White","B",5,7); place(b,ps,"White","N",6,7); place(b,ps,"White","R",7,7);
+      return { board:b, pieces:ps, turn:"White",
+        selected:undefined, legalMoves:[],
+        quantumAttempt:false, pendingSplit:undefined,
+        log:[], ply:1, winner:undefined, message:undefined };
+    };
+
+    const occSide=(s,f,r)=>{ const id=s.board[r][f].pieceId; return id ? s.pieces[id]?.side : undefined; };
+
+    // ---- 動き ----
+    const rays=(s,from,side,dirs)=>{ const res=[]; for(const {df,dr} of dirs){ let f=from.f+df,r=from.r+dr;
+      while(inside(f,r)){ const occ=occSide(s,f,r); if(!occ){res.push({f,r}); f+=df; r+=dr; continue;} if(occ!==side) res.push({f,r}); break; } } return res; };
+    const rookMoves =(s,p,from)=>rays(s,from,p.side,[{df:1,dr:0},{df:-1,dr:0},{df:0,dr:1},{df:0,dr:-1}]);
+    const bishopMoves=(s,p,from)=>rays(s,from,p.side,[{df:1,dr:1},{df:-1,dr:1},{df:1,dr:-1},{df:-1,dr:-1}]);
+    const queenMoves =(s,p,from)=>{ const set=new Set([...rookMoves(s,p,from),...bishopMoves(s,p,from)].map(t=>`${t.f},${t.r}`));
+      return [...set].map(t=>({f:+t.split(",")[0], r:+t.split(",")[1]})); };
+    const kingMoves=(s,p,from)=>{ const a=[]; for(let df=-1;df<=1;df++)for(let dr=-1;dr<=1;dr++){ if(!df&&!dr)continue;
+      const f=from.f+df,r=from.r+dr; if(!inside(f,r))continue; const occ=occSide(s,f,r); if(!occ||occ!==p.side)a.push({f,r}); } return a; };
+    const knightMoves=(s,p,from)=>{ const a=[], js=[[1,2],[2,1],[2,-1],[1,-2],[-1,-2],[-2,-1],[-2,1],[-1,2]];
+      for(const [df,dr] of js){ const f=from.f+df, r=from.r+dr; if(!inside(f,r)) continue; const occ=occSide(s,f,r); if(!occ||occ!==p.side)a.push({f,r}); } return a; };
+    const pawnMoves=(s,p,from)=>{ const a=[]; const d=dir(p.side); const f=from.f, r1=from.r+d;
+      // 前進1
+      if(inside(f,r1) && !occSide(s,f,r1)) a.push({f,r:r1});
+      // 初回2歩
+      const startRank = p.side==="White" ? 6 : 1;
+      const r2=from.r+2*d; if(from.r===startRank && !occSide(s,f,r1) && inside(f,r2) && !occSide(s,f,r2)) a.push({f,r:r2});
+      // 斜め取り
+      for(const df of [-1,1]){ const cf=f+df, cr=from.r+d; if(!inside(cf,cr)) continue; const occ=occSide(s,cf,cr); if(occ && occ!==p.side) a.push({f:cf,r:cr}); }
+      return a;
+    };
+    const legalMoves=(s,p,from)=>{
+      switch(p.kind){
+        case "R": return rookMoves(s,p,from);
+        case "B": return bishopMoves(s,p,from);
+        case "Q": return queenMoves(s,p,from);
+        case "K": return kingMoves(s,p,from);
+        case "N": return knightMoves(s,p,from);
+        case "P": return pawnMoves(s,p,from);
+      }
+      return [];
+    };
+
+    // ---- 表示（駒文字はUnicode）----
+    const pieceChar=(kind,side)=>{
+      const mapW={K:"♔",Q:"♕",R:"♖",B:"♗",N:"♘",P:"♙"};
+      const mapB={K:"♚",Q:"♛",R:"♜",B:"♝",N:"♞",P:"♟"};
+      return side==="White" ? mapW[kind] : mapB[kind];
+    };
+
+    const algebra = (sq)=> `${String.fromCharCode(97+sq.f)}${8-sq.r}`;
+
+    function Game(){
+      const [state,setState]=useState(()=>setupInitial());
+      const reset=()=>setState(setupInitial());
+
+      const selectAt=(f,r)=>{
+        const id=state.board[r][f].pieceId; if(!id) return;
+        const p=state.pieces[id]; if(p.side!==state.turn) return;
+        const from={f,r}; const moves=legalMoves(state,p,from);
+        setState(s=>({...s,selected:{from,pieceId:id},legalMoves:moves}));
+      };
+
+      const endTurn=(s,notation)=>{
+        s.log.push({ply:s.ply,side:s.turn,notation}); s.ply+=1;
+        s.turn = s.turn==="White" ? "Black" : "White";
+        s.selected=undefined; s.legalMoves=[]; s.quantumAttempt=false; s.pendingSplit=undefined; s.message=undefined;
+      };
+
+      const capture=(s,victimId,captor)=>{
+        const vic=s.pieces[victimId];
+        for(let r=0;r<8;r++)for(let f=0;f<8;f++){ if(s.board[r][f].pieceId===victimId) s.board[r][f].pieceId=undefined; }
+        if(vic.kind==="K"){ s.winner=captor.side; s.message=`${captor.side} captured the King!`; }
+        delete s.pieces[victimId];
+      };
+
+      const resolveQuantumCapture=(s,targetId)=>{
+        const coin=Math.random()<0.5?"SUCCESS":"GHOST";
+        const p=s.pieces[targetId]; if(!p) return "SUCCESS";
+        if(p.quantum?.status!=="split") return "SUCCESS";
+        return coin;
+      };
+
+      const collapseOther=(s,pid,capturedAt)=>{
+        const p=s.pieces[pid]; if(!p || p.quantum?.status!=="split") return;
+        const [a,b]=p.quantum.branches;
+        const other=(a.f===capturedAt.f && a.r===capturedAt.r) ? b : a;
+        for(let r=0;r<8;r++)for(let f=0;f<8;f++){ if(s.board[r][f].pieceId===pid) s.board[r][f].pieceId=undefined; }
+        s.board[other.r][other.f].pieceId=pid;
+        p.quantum={status:"none",origin:other,branches:[other,other]};
+      };
+
+      const maybePromote=(p,to)=>{
+        if(p.kind!=="P") return false;
+        if(p.side==="White" && to.r===0) return true;
+        if(p.side==="Black" && to.r===7) return true;
+        return false;
+      };
+
+      const makeMove=(from,to)=>{
+        const pieceId=state.board[from.r][from.f].pieceId; const p=state.pieces[pieceId];
+        const ns=DC(state);
+
+        // 分岐中の統合（動く時は一旦実体化）
+        if(p.quantum?.status==="split"){
+          for(let r=0;r<8;r++)for(let f=0;f<8;f++){ if(ns.board[r][f].pieceId===pieceId) ns.board[r][f].pieceId=undefined; }
+          ns.board[from.r][from.f].pieceId=pieceId;
+          ns.pieces[pieceId].quantum={status:"none",origin:from,branches:[from,from]};
+        }
+
+        // 捕獲
+        const victimId=ns.board[to.r][to.f].pieceId;
+        if(victimId){
+          const res=resolveQuantumCapture(ns,victimId);
+          if(res==="SUCCESS") capture(ns,victimId,ns.pieces[pieceId]);
+          else collapseOther(ns,victimId,to);
+        }
+
+        // 進める
+        ns.board[from.r][from.f].pieceId=undefined;
+        ns.board[to.r][to.f].pieceId=pieceId;
+        ns.pieces[pieceId].quantum={status:"none",origin:to,branches:[to,to]};
+
+        // プロモーション（Queen固定）
+        if(maybePromote(ns.pieces[pieceId],to)) ns.pieces[pieceId].kind="Q";
+
+        // 量子試行
+        if(state.quantumAttempt && QE_KINDS.includes(ns.pieces[pieceId].kind)){
+          const coin=Math.random()<0.5?"HEADS":"TAILS";
+          if(coin==="HEADS"){
+            endTurn(ns, `${state.turn}: ${ns.pieces[pieceId].kind}${ns.pieces[pieceId].side[0]} to ${algebra(to)} (Q:HEADS)`);
+            setState(ns); return;
+          }else{
+            // 2手目を選ばせる：originは from
+            ns.pieces[pieceId].quantum={status:"none",origin:from,branches:[to,to]};
+            ns.pendingSplit={pieceId,firstDest:to,coin:"TAILS"};
+            ns.message=`Quantum coin = TAILS. もう一つの到達可能・空マスを選択`;
+            setState(ns); return;
+          }
+        }else{
+          endTurn(ns, `${state.turn}: ${ns.pieces[pieceId].kind}${ns.pieces[pieceId].side[0]} to ${algebra(to)}`);
+          setState(ns); return;
+        }
+      };
+
+      const onClickSquare=(f,r)=>{
+        if(state.winner) return;
+        const sq={f,r};
+
+        // 分岐2手目
+        if(state.pendingSplit){
+          const {pieceId,firstDest,coin}=state.pendingSplit;
+          if(coin==="TAILS"){
+            const p=state.pieces[pieceId]; if(!p) return;
+            const origin=p.quantum?.origin;
+            // originからの合法＆空マスのみ、firstDestと同一は不可
+            const legal=legalMoves(state,p,origin).filter(s=>!state.board[s.r][s.f].pieceId);
+            if(!legal.some(x=>sqEq(x,sq)) || sqEq(firstDest,sq)) return;
+            const ns=DC(state); const np=ns.pieces[pieceId];
+            ns.board[origin.r][origin.f].pieceId=undefined;
+            ns.board[firstDest.r][firstDest.f].pieceId=pieceId;
+            ns.board[r][f].pieceId=pieceId;
+            np.quantum={status:"split",origin,branches:[firstDest,sq]};
+            endTurn(ns, `${state.turn}: Q-split to ${algebra(firstDest)} & ${algebra(sq)}`);
+            setState(ns); return;
+          }
+        }
+
+        const id=state.board[r][f].pieceId;
+
+        // 既選択→移動
+        if(state.selected?.pieceId){
+          const from=state.selected.from;
+          if(!state.legalMoves.some(m=>sqEq(m,sq))){
+            // 味方をタップで選び直し
+            if(id){ const p2=state.pieces[id]; if(p2.side===state.turn) selectAt(f,r); }
+            return;
+          }
+          makeMove(from,sq); return;
+        }
+
+        // 未選択→選択
+        if(id){ const p=state.pieces[id]; if(p.side===state.turn) selectAt(f,r); }
+      };
+
+      // UI
+      const tileClass=(f,r)=>{
+        const dark=(f+r)%2===1;
+        const base=dark?"bg-emerald-700":"bg-emerald-200";
+        const sel=state.selected?.from && sqEq(state.selected.from,{f,r});
+        const legal=state.legalMoves.some(m=>m.f===f&&m.r===r);
+        const hint = sel ? "ring-4 ring-indigo-400" : (legal ? "ring-2 ring-indigo-300" : "");
+        return `${base} ${hint} relative w-12 h-12 flex items-center justify-center rounded-md shadow-sm`;
+      };
+
+      const renderPiece=(id)=>{
+        if(!id) return null;
+        const p=state.pieces[id];
+        const qe=QE_KINDS.includes(p.kind);
+        return (
+          <div className={`piece ${p.side==="White"?"w-side":"b-side"}`}>
+            <span className="piece-text">{pieceChar(p.kind,p.side)}</span>
+            {qe && <span className="badge">Q</span>}
+            {p.quantum?.status==="split" && <span className="badge badge-left">ψ</span>}
+          </div>
+        );
+      };
+
+      const statusText=()=> state.winner ? `勝者: ${state.winner}` : `手番: ${state.turn}　${state.quantumAttempt?"（量子試行 ON）":""}`;
+      const legend="量子分岐: R/B/Q。量子試行ON→TAILSで2地点に同時配置。片方を取りに来たら50%で幻／50%で実体。プロモーションはQ固定。";
+
+      return (
+        <div className="w-full min-h-screen p-4 sm:p-6 bg-neutral-50 text-neutral-900">
+          <div className="max-w-5xl mx-auto grid grid-cols-1 lg:grid-cols-[auto_1fr] gap-6">
+            <div className="flex flex-col gap-3 items-center">
+              <div className="grid grid-cols-8 gap-1 p-2 bg-emerald-50 rounded-2xl shadow-lg border border-emerald-200">
+                {Array.from({length:8}).map((_,r)=>Array.from({length:8}).map((__,f)=>(
+                  <button key={`${f},${r}`} className={tileClass(f,r)} onClick={()=>onClickSquare(f,r)} disabled={!!state.winner}>
+                    {renderPiece(state.board[r][f].pieceId)}
+                  </button>
+                )))}
+              </div>
+            </div>
+            <div className="flex flex-col gap-4">
+              <div className="p-4 rounded-2xl bg-white shadow border">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="text-lg font-bold">量子チェス v1</div>
+                  <button className={"px-3 py-1 rounded-xl border shadow " + (state.quantumAttempt?"bg-indigo-600 text-white":"bg-white")}
+                          onClick={()=>setState(s=>({...s,quantumAttempt:!s.quantumAttempt}))}
+                          disabled={!!state.winner}>量子試行</button>
+                </div>
+                <div className="mt-1 text-sm text-neutral-600">{statusText()}</div>
+                {state.message && <div className="mt-2 text-sm text-indigo-700">{state.message}</div>}
+                <div className="mt-3 text-xs text-neutral-500 leading-relaxed">{legend}</div>
+                <div className="mt-3 flex gap-2">
+                  <button className="px-3 py-1 rounded-xl border shadow bg-white hover:bg-neutral-50" onClick={reset}>リセット</button>
+                </div>
+              </div>
+              <div className="p-4 rounded-2xl bg-white shadow border max-h-[50vh] overflow-auto">
+                <div className="font-semibold mb-2">棋譜（簡易）</div>
+                <ol className="text-sm space-y-1 list-decimal list-inside">
+                  {state.log.map((m,i)=>(<li key={i} className="font-mono">{m.notation}</li>))}
+                </ol>
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    const root=ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<Game />);
+  </script>
+
+  <!-- ========== 単一HTML内で manifest / SW を動的生成（PWA） ========== -->
+  <script>
+    // 簡易アイコン（DataURL）
+    function makePngDataURL(size, bg="#1f2937", fg="#ffffff", ch="Q") {
+      const c=document.createElement('canvas'); c.width=c.height=size; const ctx=c.getContext('2d');
+      ctx.fillStyle=bg; ctx.fillRect(0,0,size,size);
+      ctx.fillStyle=fg; ctx.font=`${Math.round(size*0.6)}px system-ui, sans-serif`;
+      ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText(ch, size/2, size/2+size*0.05);
+      return c.toDataURL('image/png');
+    }
+    const icon192 = makePngDataURL(192,"#0b1020","#ffffff","Q");
+    const icon512 = makePngDataURL(512,"#0b1020","#ffffff","Q");
+
+    // manifest
+    const manifest = {
+      name: "量子チェス（Quantum Chess）",
+      short_name: "量子チェス",
+      start_url: "./",
+      scope: "./",
+      display: "standalone",
+      background_color: "#0b1020",
+      theme_color: "#111827",
+      orientation: "portrait",
+      icons: [
+        { src: icon192, sizes: "192x192", type: "image/png" },
+        { src: icon512, sizes: "512x512", type: "image/png" }
+      ]
+    };
+    const manifestBlob = new Blob([JSON.stringify(manifest)], {type:"application/manifest+json"});
+    const manifestURL  = URL.createObjectURL(manifestBlob);
+    const link = document.createElement('link'); link.rel='manifest'; link.href=manifestURL; document.head.appendChild(link);
+
+    // Service Worker（Blob登録）
+    const swCode = `
+      const CACHE_NAME='quantum-chess-v1';
+      const APP_SHELL=['./','./index.html'];
+      self.addEventListener('install',e=>{
+        e.waitUntil(caches.open(CACHE_NAME).then(c=>c.addAll(APP_SHELL)).then(()=>self.skipWaiting()));
+      });
+      self.addEventListener('activate',e=>{
+        e.waitUntil(caches.keys().then(keys=>Promise.all(keys.map(k=>k!==CACHE_NAME && caches.delete(k)))).then(()=>self.clients.claim()));
+      });
+      self.addEventListener('fetch',e=>{
+        const url=new URL(e.request.url);
+        if(url.origin===location.origin){
+          e.respondWith(caches.match(e.request).then(r=>r||fetch(e.request)));
+        }else{
+          e.respondWith(fetch(e.request).catch(()=>caches.match(e.request)));
+        }
+      });
+    `;
+    if ('serviceWorker' in navigator) {
+      const swBlob=new Blob([swCode],{type:'text/javascript'});
+      const swUrl=URL.createObjectURL(swBlob);
+      window.addEventListener('load',()=>navigator.serviceWorker.register(swUrl).catch(e=>console.error('SW reg error',e)));
+    }
+  </script>
+</body>
+</html>
